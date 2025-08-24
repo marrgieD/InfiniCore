@@ -63,3 +63,8 @@ target("infinirt-test")
     add_files(os.projectdir().."/src/infinirt-test/*.cc")
     set_installdir(os.getenv("INFINI_ROOT") or (os.getenv(is_host("windows") and "HOMEPATH" or "HOME") .. "/.infini"))
 target_end()
+
+set_symbols("debug")
+set_optimize("none")
+add_cxflags("-g", "-fno-omit-frame-pointer", "-fno-inline", {public = true})
+add_ldflags("-Wl,--export-dynamic", {public = true})

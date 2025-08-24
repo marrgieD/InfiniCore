@@ -1,0 +1,156 @@
+#include "topk_router_metax.h"
+#include "../../../devices/metax/metax_common.h"
+#include "../../../devices/metax/metax_kernel_common.h"
+#include <cub/block/block_reduce.cuh> // 【关键修正】: 补上CUB库的头文件
+
+namespace op::topk_router::metax {
+
+// 定义一个结构体，方便在Top-K计算中同时保存值和索引
+template <typename T>
+struct ValueIndexPair {
+    T value;
+    int32_t index;
+};
+
+// 定义一个用于并行规约的自定义操作，目的是找出最大的ValueIndexPair
+template <typename T>
+struct MaxOp {
+    __device__ __forceinline__ ValueIndexPair<T> operator()(const ValueIndexPair<T>& a, const ValueIndexPair<T>& b) const {
+        return a.value >= b.value ? a : b;
+    }
+};
+
+template <unsigned int BLOCK_SIZE, typename Tdata, typename Tcompute>
+__global__ void topkRouterKernel(
+    int32_t *__restrict__ indices,
+    Tdata *__restrict__ weights,
+    const Tdata *__restrict__ input,
+    size_t num_experts,
+    size_t top_k) 
+{
+    // 定义线程块内共享内存
+    extern __shared__ char shared_mem_char[];
+    Tcompute *row_data = (Tcompute*)shared_mem_char;
+    ValueIndexPair<Tcompute> *pair_data = (ValueIndexPair<Tcompute>*) shared_mem_char;
+
+    // 1. 加载数据到共享内存
+    const int token_idx = blockIdx.x;
+    for (unsigned int i = threadIdx.x; i < num_experts; i += blockDim.x) {
+        row_data[i] = (Tcompute)input[token_idx * num_experts + i];
+    }
+    __syncthreads();
+
+    // 2. 在共享内存中进行Softmax (并行计算)
+    using BlockReduce = cub::BlockReduce<Tcompute, BLOCK_SIZE>;
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+
+    // a. 找最大值
+    Tcompute max_val = row_data[threadIdx.x];
+    for (unsigned int i = threadIdx.x + blockDim.x; i < num_experts; i += blockDim.x) {
+        max_val = max(max_val, row_data[i]);
+    }
+    max_val = BlockReduce(temp_storage).Reduce(max_val, cub::Max());
+    __syncthreads();
+
+    // b. 减最大值后求exp，并计算总和
+    Tcompute sum_exp = 0;
+    for (unsigned int i = threadIdx.x; i < num_experts; i += blockDim.x) {
+        row_data[i] = expf(row_data[i] - max_val);
+        sum_exp += row_data[i];
+    }
+    sum_exp = BlockReduce(temp_storage).Sum(sum_exp);
+    __syncthreads();
+
+    // c. 归一化
+    Tcompute inv_sum_exp = 1.0f / (sum_exp + 1e-20f);
+    for (unsigned int i = threadIdx.x; i < num_experts; i += blockDim.x) {
+        row_data[i] *= inv_sum_exp;
+    }
+    __syncthreads();
+
+    // 3. 在共享内存中进行Top-K
+    for (unsigned int k = 0; k < top_k; ++k) {
+        // a. 将数据构造成(值, 索引)对
+        ValueIndexPair<Tcompute> local_max = {-INFINITY, -1};
+        for (unsigned int i = threadIdx.x; i < num_experts; i += blockDim.x) {
+            if (row_data[i] > local_max.value) {
+                local_max = {row_data[i], (int32_t)i};
+            }
+        }
+        
+        // b. 并行规约，找到当前的最大值和它的索引
+        using PairReduce = cub::BlockReduce<ValueIndexPair<Tcompute>, BLOCK_SIZE>;
+        __shared__ typename PairReduce::TempStorage pair_temp_storage;
+        ValueIndexPair<Tcompute> top_pair = PairReduce(pair_temp_storage).Reduce(local_max, MaxOp<Tcompute>());
+        __syncthreads();
+
+        // c. 由块内的第一个线程，将结果写回全局内存
+        if (threadIdx.x == 0) {
+            indices[token_idx * top_k + k] = top_pair.index;
+            weights[token_idx * top_k + k] = (Tdata)top_pair.value;
+            if (top_pair.index >= 0 && (unsigned int)top_pair.index < num_experts) {
+                 row_data[top_pair.index] = -INFINITY;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Opaque结构体，严格模仿rms_norm
+struct Descriptor::Opaque {
+    std::shared_ptr<device::metax::Handle::Internal> internal;
+};
+
+Descriptor::~Descriptor() {
+    delete _opaque;
+}
+
+// create函数，严格模仿rms_norm
+infiniStatus_t Descriptor::create(
+    infiniopHandle_t handle,
+    Descriptor **desc_ptr,
+    infiniopTensorDescriptor_t indices_desc,
+    infiniopTensorDescriptor_t weights_desc,
+    infiniopTensorDescriptor_t input_desc,
+    size_t top_k) {
+    auto result = TopKRouterInfo::create(indices_desc, weights_desc, input_desc, top_k);
+    CHECK_RESULT(result);
+    *desc_ptr = new Descriptor(
+        new Opaque{reinterpret_cast<device::metax::Handle *>(handle)->internal()},
+        result.take(), 0, handle->device, handle->device_id);
+    return INFINI_STATUS_SUCCESS;
+}
+
+// calculate函数，严格模仿rms_norm
+infiniStatus_t Descriptor::calculate(
+    void *workspace, size_t workspace_size,
+    void *indices, void *weights, const void *input,
+    void *stream_) const {
+
+    auto num_tokens = _info.input_shape[0];
+    auto num_experts = _info.input_shape[1];
+    auto stream = reinterpret_cast<hcStream_t>(stream_);
+
+    dim3 grid(num_tokens);
+    dim3 block(256); // 线程块大小可以根据硬件和num_experts进行调优
+    size_t smem_size = std::max(num_experts * sizeof(float), num_experts * sizeof(ValueIndexPair<float>));
+
+#define LAUNCH_KERNEL(Tdata, Tcompute)                                                      \
+    topkRouterKernel<256, Tdata, Tcompute><<<grid, block, smem_size, stream>>>( \
+        (int32_t*)indices, (Tdata*)weights, (const Tdata*)input, num_experts, _info.top_k)
+
+    if (_info.dtype == INFINI_DTYPE_F16) {
+        LAUNCH_KERNEL(half, float);
+    } else if (_info.dtype == INFINI_DTYPE_BF16) {
+        LAUNCH_KERNEL(__hpcc_bfloat16, float);
+    } else if (_info.dtype == INFINI_DTYPE_F32) {
+        LAUNCH_KERNEL(float, float);
+    } else {
+        return INFINI_STATUS_BAD_TENSOR_DTYPE;
+    }
+#undef LAUNCH_KERNEL
+    
+    //CHECK_METAX_ERROR(hcGetLastError());
+    return INFINI_STATUS_SUCCESS;
+}
+} // namespace op::topk_router::metax

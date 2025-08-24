@@ -489,3 +489,37 @@ def conv_(lib):
     lib.infiniopDestroyConvDescriptor.argtypes = [
         infiniopOperatorDescriptor_t,
     ]
+
+@OpRegister.operator
+def topk_router_(lib):
+    lib.infiniopCreateTopKRouterDescriptor.restype = c_int32
+    lib.infiniopCreateTopKRouterDescriptor.argtypes = [
+        infiniopHandle_t,
+        POINTER(infiniopOperatorDescriptor_t),
+        infiniopTensorDescriptor_t, # indices_desc
+        infiniopTensorDescriptor_t, # weights_desc
+        infiniopTensorDescriptor_t, # input_desc
+        c_size_t,                   # top_k
+    ]
+
+    lib.infiniopGetTopKRouterWorkspaceSize.restype = c_int32
+    lib.infiniopGetTopKRouterWorkspaceSize.argtypes = [
+        infiniopOperatorDescriptor_t,
+        POINTER(c_size_t),
+    ]
+
+    lib.infiniopTopKRouter.restype = c_int32
+    lib.infiniopTopKRouter.argtypes = [
+        infiniopOperatorDescriptor_t,
+        c_void_p, # workspace
+        c_size_t, # workspace_size
+        c_void_p, # indices
+        c_void_p, # weights
+        c_void_p, # input
+        c_void_p, # stream
+    ]
+
+    lib.infiniopDestroyTopKRouterDescriptor.restype = c_int32
+    lib.infiniopDestroyTopKRouterDescriptor.argtypes = [
+        infiniopOperatorDescriptor_t,
+    ]

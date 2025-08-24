@@ -311,3 +311,8 @@ target_end()
 
 -- Tests
 includes("xmake/test.lua")
+
+set_symbols("debug")
+set_optimize("none")
+add_cxflags("-g", "-fno-omit-frame-pointer", "-fno-inline", {public = true})
+add_ldflags("-Wl,--export-dynamic", {public = true})
